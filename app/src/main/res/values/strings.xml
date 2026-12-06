@@ -1,0 +1,36 @@
+<resources>
+    <string name="app_name">ClipForge</string>
+    <string name="nav_studio">Studio</string>
+    <string name="nav_exports">Exports</string>
+    <string name="hero_badge">AI VIDEO CLIPPER</string>
+    <string name="hero_title">Drop Any MP4. Get S-Tier Shorts.</string>
+    <string name="hero_subtitle">Auto-detect viral hooks in Tagalog &amp; English, crop to 9:16, burn dynamic captions, and export straight to Gallery.</string>
+    <string name="btn_import_mp4">Import MP4</string>
+    <string name="btn_import_files">Browse MP4 Files</string>
+    <string name="section_recent_projects">Recent Projects</string>
+    <string name="section_quick_exports">Ready to Post</string>
+    <string name="empty_projects_title">No Video Projects Yet</string>
+    <string name="empty_projects_desc">Import a horizontal or raw MP4 video and let AI find your highest-retention TikTok and YouTube Shorts clips.</string>
+    <string name="empty_exports_title">No Exported Shorts Yet</string>
+    <string name="empty_exports_desc">Open any detected clip in the studio and tap Export 9:16 MP4 to save it to your device Gallery.</string>
+    <string name="setup_sheet_title">Configure AI Clipper</string>
+    <string name="setup_clip_count">Clips to Detect</string>
+    <string name="setup_duration_range">Target Clip Length</string>
+    <string name="setup_editing_preset">S-Tier Auto-Edit Preset</string>
+    <string name="setup_hook_zoom">Punch-In Hook Zoom (first 1.5s)</string>
+    <string name="btn_start_ai_clip">Auto-Clip with AI</string>
+    <string name="btn_cancel">Cancel</string>
+    <string name="btn_retry">Try Again</string>
+    <string name="btn_export_mp4">Export 9:16 MP4</string>
+    <string name="btn_share_video">Share to TikTok / Shorts</string>
+    <string name="btn_copy_caption">Copy Caption</string>
+    <string name="btn_copy_title">Copy Title &amp; Tags</string>
+    <string name="copied_feedback">Copied to clipboard</string>
+    <string name="saved_gallery_feedback">Saved to Gallery (Movies/ClipForge)</string>
+    <string name="tab_tiktok">TikTok</string>
+    <string name="tab_youtube_shorts">YT Shorts</string>
+    <string name="cd_app_hero">ClipForge AI dark studio illustration</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_play_pause">Toggle play or pause</string>
+    <string name="cd_delete">Delete item</string>
+</resources>

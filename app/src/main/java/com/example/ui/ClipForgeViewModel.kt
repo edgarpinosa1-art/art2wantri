@@ -1,0 +1,571 @@
+package com.example.ui
+
+import android.app.Application
+import android.net.Uri
+import android.util.Log
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.ai.BrollMediaRepository
+import com.example.ai.BrollSearchResult
+import com.example.ai.ClipAnalysisConfig
+import com.example.ai.FaceTrackingAnalyzer
+import com.example.ai.GeminiClipAnalyzer
+import com.example.ai.MediaPrepHelper
+import com.example.ai.VideoMetadataInfo
+import com.example.data.local.ClipForgeDatabase
+import com.example.data.local.ClipProjectEntity
+import com.example.data.local.ExportedClipEntity
+import com.example.data.local.FaceTrackSerializer
+import com.example.data.local.SceneInsertCue
+import com.example.data.local.SceneInsertSerializer
+import com.example.data.local.ViralClipEntity
+import com.example.data.local.WaveformSerializer
+import com.example.data.repository.ClipForgeRepository
+import com.example.media.Media3ClipExporter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+private const val TAG = "ClipForgeViewModel"
+
+sealed interface AnalysisUiState {
+    data object Idle : AnalysisUiState
+    data object InspectingVideo : AnalysisUiState
+    data class PreparingMedia(val fileName: String) : AnalysisUiState
+    data class AnalyzingWithAi(val fileName: String) : AnalysisUiState
+    data class TrackingFaces(val fileName: String) : AnalysisUiState
+    data class Success(val projectId: Long) : AnalysisUiState
+    data class Error(val message: String) : AnalysisUiState
+}
+
+sealed interface ExportUiState {
+    data object Idle : ExportUiState
+    data class Rendering(val clipId: Long, val progressPercent: Int) : ExportUiState
+    data class Completed(
+        val clipId: Long,
+        val outputUri: Uri,
+        val fileSizeBytes: Long
+    ) : ExportUiState
+    data class Error(val clipId: Long, val message: String) : ExportUiState
+}
+
+sealed interface BatchExportUiState {
+    data object Idle : BatchExportUiState
+    data class Running(
+        val currentIndex: Int,
+        val totalCount: Int,
+        val clipTitle: String,
+        val progressPercent: Int
+    ) : BatchExportUiState
+    data class Completed(val exportedCount: Int) : BatchExportUiState
+    data class Error(val message: String) : BatchExportUiState
+}
+
+sealed interface HookRegenUiState {
+    data object Idle : HookRegenUiState
+    data object Loading : HookRegenUiState
+    data class Suggestions(val hooks: List<String>) : HookRegenUiState
+    data class Error(val message: String) : HookRegenUiState
+}
+
+sealed interface SceneDirectorUiState {
+    data object Idle : SceneDirectorUiState
+    data object DirectingScenes : SceneDirectorUiState
+    data class SearchingBroll(val cueId: String, val query: String) : SceneDirectorUiState
+    data class BrollPicker(
+        val cueId: String,
+        val query: String,
+        val results: List<BrollSearchResult>,
+        val isDownloading: Boolean = false
+    ) : SceneDirectorUiState
+    data class GeneratingAiVisual(val cueId: String) : SceneDirectorUiState
+    data class Error(val message: String) : SceneDirectorUiState
+}
+
+class ClipForgeViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val database = ClipForgeDatabase.getInstance(application)
+    private val repository = ClipForgeRepository(database.clipDao())
+    private val analyzer = GeminiClipAnalyzer()
+    private val brollRepo = BrollMediaRepository(application)
+    private val exporter = Media3ClipExporter(application)
+
+    private var batchJob: Job? = null
+
+    val projects: StateFlow<List<ClipProjectEntity>> = repository.projects
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val exports: StateFlow<List<ExportedClipEntity>> = repository.exports
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private val _pendingVideoInfo = MutableStateFlow<VideoMetadataInfo?>(null)
+    val pendingVideoInfo: StateFlow<VideoMetadataInfo?> = _pendingVideoInfo.asStateFlow()
+
+    private val _analysisState = MutableStateFlow<AnalysisUiState>(AnalysisUiState.Idle)
+    val analysisState: StateFlow<AnalysisUiState> = _analysisState.asStateFlow()
+
+    private val _exportState = MutableStateFlow<ExportUiState>(ExportUiState.Idle)
+    val exportState: StateFlow<ExportUiState> = _exportState.asStateFlow()
+
+    private val _batchExportState = MutableStateFlow<BatchExportUiState>(BatchExportUiState.Idle)
+    val batchExportState: StateFlow<BatchExportUiState> = _batchExportState.asStateFlow()
+
+    private val _hookRegenState = MutableStateFlow<HookRegenUiState>(HookRegenUiState.Idle)
+    val hookRegenState: StateFlow<HookRegenUiState> = _hookRegenState.asStateFlow()
+
+    private val _sceneDirectorState = MutableStateFlow<SceneDirectorUiState>(SceneDirectorUiState.Idle)
+    val sceneDirectorState: StateFlow<SceneDirectorUiState> = _sceneDirectorState.asStateFlow()
+
+    fun observeProject(projectId: Long): Flow<ClipProjectEntity?> =
+        repository.observeProject(projectId)
+
+    fun observeClipsForProject(projectId: Long): Flow<List<ViralClipEntity>> =
+        repository.observeClipsForProject(projectId)
+
+    fun observeClip(clipId: Long): Flow<ViralClipEntity?> =
+        repository.observeClip(clipId)
+
+    fun onVideoUriSelected(uri: Uri) {
+        viewModelScope.launch {
+            _analysisState.value = AnalysisUiState.InspectingVideo
+            try {
+                val info = MediaPrepHelper.inspectVideo(getApplication(), uri)
+                _pendingVideoInfo.value = info
+                _analysisState.value = AnalysisUiState.Idle
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed inspecting selected MP4", e)
+                _analysisState.value = AnalysisUiState.Error(
+                    e.localizedMessage ?: "Unable to read the selected MP4 file."
+                )
+            }
+        }
+    }
+
+    fun dismissConfigurator() {
+        _pendingVideoInfo.value = null
+    }
+
+    fun startAiClipAnalysis(config: ClipAnalysisConfig) {
+        val info = _pendingVideoInfo.value ?: return
+        _pendingVideoInfo.value = null
+
+        viewModelScope.launch {
+            try {
+                _analysisState.value = AnalysisUiState.PreparingMedia(info.displayName)
+                val payload = MediaPrepHelper.preparePayloadForGemini(getApplication(), info)
+
+                _analysisState.value = AnalysisUiState.AnalyzingWithAi(info.displayName)
+                val result = analyzer.analyzeVideoForClips(payload, config)
+
+                _analysisState.value = AnalysisUiState.TrackingFaces(info.displayName)
+                val waveform = FaceTrackingAnalyzer.extractAudioWaveform(
+                    context = getApplication(),
+                    uri = info.uri,
+                    durationMs = info.durationMs
+                )
+                val trackedClips = result.clips.map { clip ->
+                    val faceInfo = FaceTrackingAnalyzer.analyzeClipFaces(
+                        context = getApplication(),
+                        uri = info.uri,
+                        clipStartMs = clip.startTimeMs,
+                        clipEndMs = clip.endTimeMs
+                    )
+                    clip.copy(
+                        framingMode = faceInfo.recommendedFraming.name,
+                        detectedFacesCount = faceInfo.maxFacesDetected,
+                        faceTracksJson = FaceTrackSerializer.toJson(faceInfo.trackPoints)
+                    )
+                }
+
+                // Best-effort fast external Wikimedia Commons B-roll auto-attach for primary cues
+                val enrichedClips = withTimeoutOrNull(5_000L) {
+                    coroutineScope {
+                        trackedClips.map { clip ->
+                            async {
+                                enrichClipPrimaryCueWithBroll(clip)
+                            }
+                        }.awaitAll()
+                    }
+                } ?: trackedClips
+
+                val project = ClipProjectEntity(
+                    title = info.displayName.substringBeforeLast('.').ifBlank { "Untitled Video" },
+                    sourceUri = info.uri.toString(),
+                    thumbnailPath = info.thumbnailPath,
+                    durationMs = info.durationMs,
+                    width = info.width,
+                    height = info.height,
+                    fileSizeBytes = info.fileSizeBytes,
+                    detectedLanguage = result.detectedLanguage,
+                    targetClipCount = config.clipCount,
+                    minDurationSec = config.minDurationSec,
+                    maxDurationSec = config.maxDurationSec,
+                    defaultStyle = config.defaultStyle.name,
+                    waveformJson = WaveformSerializer.toJson(waveform)
+                )
+
+                val savedProjectId = repository.saveProjectWithClips(project, enrichedClips)
+                _analysisState.value = AnalysisUiState.Success(savedProjectId)
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "AI analysis timed out", e)
+                _analysisState.value = AnalysisUiState.Error(
+                    "AI analysis timed out while scanning the video. Please try again."
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "AI clip detection failed", e)
+                _analysisState.value = AnalysisUiState.Error(
+                    e.localizedMessage ?: "Failed to analyze video with Gemini AI."
+                )
+            }
+        }
+    }
+
+    fun resetAnalysisState() {
+        _analysisState.value = AnalysisUiState.Idle
+    }
+
+    fun updateClip(updated: ViralClipEntity) {
+        viewModelScope.launch {
+            repository.updateClip(updated)
+        }
+    }
+
+    fun regenerateHooks(clip: ViralClipEntity, language: String) {
+        if (_hookRegenState.value is HookRegenUiState.Loading) return
+        viewModelScope.launch {
+            _hookRegenState.value = HookRegenUiState.Loading
+            try {
+                val hooks = analyzer.regenerateHooksForClip(clip, language)
+                if (hooks.isNotEmpty()) {
+                    _hookRegenState.value = HookRegenUiState.Suggestions(hooks)
+                } else {
+                    _hookRegenState.value = HookRegenUiState.Error("No alternative hooks returned.")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Hook regeneration failed", e)
+                _hookRegenState.value = HookRegenUiState.Error(
+                    e.localizedMessage ?: "Unable to generate alternative hooks."
+                )
+            }
+        }
+    }
+
+    fun resetHookRegenState() {
+        _hookRegenState.value = HookRegenUiState.Idle
+    }
+
+    private suspend fun enrichClipPrimaryCueWithBroll(clip: ViralClipEntity): ViralClipEntity {
+        val cues = clip.parsedSceneInserts().toMutableList()
+        if (cues.isEmpty()) return clip
+        val firstCue = cues.first()
+        val query = firstCue.brollQuery.ifBlank { firstCue.headline }
+        if (query.isBlank()) return clip
+        return try {
+            val hits = brollRepo.searchWikimediaCommons(query, limit = 3)
+            val topHit = hits.firstOrNull() ?: return clip
+            val cached = brollRepo.downloadBrollToCache(topHit, firstCue.id)
+            cues[0] = firstCue.copy(
+                localImagePath = cached.localPath,
+                sourceAttribution = cached.attribution
+            )
+            clip.copy(sceneInsertsJson = SceneInsertSerializer.toJson(cues))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Auto B-roll pre-fetch skipped for '${firstCue.brollQuery}'", e)
+            clip
+        }
+    }
+
+    fun autoDirectScenes(clip: ViralClipEntity, language: String) {
+        if (_sceneDirectorState.value is SceneDirectorUiState.DirectingScenes) return
+        viewModelScope.launch {
+            _sceneDirectorState.value = SceneDirectorUiState.DirectingScenes
+            try {
+                val cues = analyzer.generateSceneInsertsForClip(clip, language)
+                val updated = clip.copy(
+                    sceneInsertsJson = SceneInsertSerializer.toJson(cues),
+                    showSceneInserts = true
+                )
+                val enriched = withTimeoutOrNull(4_500L) {
+                    enrichClipPrimaryCueWithBroll(updated)
+                } ?: updated
+                repository.updateClip(enriched)
+                _sceneDirectorState.value = SceneDirectorUiState.Idle
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "AI Scene Director failed", e)
+                _sceneDirectorState.value = SceneDirectorUiState.Error(
+                    e.localizedMessage ?: "Failed directing 2D/2.5D/3D scenes."
+                )
+            }
+        }
+    }
+
+    fun searchBrollForCue(cueId: String, query: String) {
+        viewModelScope.launch {
+            _sceneDirectorState.value = SceneDirectorUiState.SearchingBroll(cueId, query)
+            try {
+                val results = brollRepo.searchWikimediaCommons(query, limit = 8)
+                _sceneDirectorState.value = SceneDirectorUiState.BrollPicker(
+                    cueId = cueId,
+                    query = query,
+                    results = results
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Wikimedia B-roll search failed", e)
+                _sceneDirectorState.value = SceneDirectorUiState.Error(
+                    e.localizedMessage ?: "Unable to fetch B-roll from Wikimedia Commons."
+                )
+            }
+        }
+    }
+
+    fun selectWikimediaBrollForCue(
+        clip: ViralClipEntity,
+        cueId: String,
+        result: BrollSearchResult
+    ) {
+        val currentPicker = _sceneDirectorState.value as? SceneDirectorUiState.BrollPicker
+        viewModelScope.launch {
+            if (currentPicker != null) {
+                _sceneDirectorState.value = currentPicker.copy(isDownloading = true)
+            }
+            try {
+                val cached = brollRepo.downloadBrollToCache(result, cueId)
+                attachImageToCue(clip, cueId, cached.localPath, cached.attribution)
+                _sceneDirectorState.value = SceneDirectorUiState.Idle
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Downloading B-roll failed", e)
+                _sceneDirectorState.value = SceneDirectorUiState.Error(
+                    e.localizedMessage ?: "Unable to download selected B-roll visual."
+                )
+            }
+        }
+    }
+
+    fun importGalleryBrollForCue(
+        clip: ViralClipEntity,
+        cueId: String,
+        uri: Uri
+    ) {
+        viewModelScope.launch {
+            try {
+                val cached = brollRepo.importGalleryImageForCue(uri, cueId)
+                attachImageToCue(clip, cueId, cached.localPath, cached.attribution)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Gallery B-roll import failed", e)
+                _sceneDirectorState.value = SceneDirectorUiState.Error(
+                    e.localizedMessage ?: "Unable to import selected image."
+                )
+            }
+        }
+    }
+
+    fun generateAiVisualForCue(
+        clip: ViralClipEntity,
+        cue: SceneInsertCue
+    ) {
+        if (_sceneDirectorState.value is SceneDirectorUiState.GeneratingAiVisual) return
+        viewModelScope.launch {
+            _sceneDirectorState.value = SceneDirectorUiState.GeneratingAiVisual(cue.id)
+            try {
+                val cached = brollRepo.generateAiBrollVisual(
+                    headline = cue.headline,
+                    brollQuery = cue.brollQuery,
+                    cueId = cue.id
+                )
+                attachImageToCue(clip, cue.id, cached.localPath, cached.attribution)
+                _sceneDirectorState.value = SceneDirectorUiState.Idle
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "AI visual generation failed", e)
+                _sceneDirectorState.value = SceneDirectorUiState.Error(
+                    e.localizedMessage ?: "AI image generation failed. Check connection or Firebase Blaze quota."
+                )
+            }
+        }
+    }
+
+    fun resetSceneDirectorState() {
+        _sceneDirectorState.value = SceneDirectorUiState.Idle
+    }
+
+    private suspend fun attachImageToCue(
+        clip: ViralClipEntity,
+        cueId: String,
+        localPath: String,
+        attribution: String
+    ) {
+        val updatedCues = clip.parsedSceneInserts().map { cue ->
+            if (cue.id == cueId) {
+                cue.copy(localImagePath = localPath, sourceAttribution = attribution)
+            } else {
+                cue
+            }
+        }
+        repository.updateClip(
+            clip.copy(
+                sceneInsertsJson = SceneInsertSerializer.toJson(updatedCues),
+                showSceneInserts = true
+            )
+        )
+    }
+
+    fun exportClip(projectId: Long, clipId: Long) {
+        if (_exportState.value is ExportUiState.Rendering) return
+
+        viewModelScope.launch {
+            _exportState.value = ExportUiState.Rendering(clipId = clipId, progressPercent = 0)
+            try {
+                val project = repository.getProjectById(projectId)
+                    ?: throw IllegalStateException("Source video project not found.")
+                val clip = repository.getClipById(clipId)
+                    ?: throw IllegalStateException("Clip details not found.")
+
+                val result = exporter.exportClipToGallery(
+                    sourceUri = Uri.parse(project.sourceUri),
+                    sourceWidth = project.width,
+                    sourceHeight = project.height,
+                    clip = clip,
+                    onProgress = { progress ->
+                        _exportState.value = ExportUiState.Rendering(
+                            clipId = clipId,
+                            progressPercent = progress
+                        )
+                    }
+                )
+
+                repository.recordExport(
+                    clip = clip,
+                    projectTitle = project.title,
+                    outputUri = result.galleryUri.toString(),
+                    fileSizeBytes = result.fileSizeBytes,
+                    resolutionLabel = result.resolutionLabel
+                )
+
+                _exportState.value = ExportUiState.Completed(
+                    clipId = clipId,
+                    outputUri = result.galleryUri,
+                    fileSizeBytes = result.fileSizeBytes
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Exporting clip failed", e)
+                _exportState.value = ExportUiState.Error(
+                    clipId = clipId,
+                    message = e.localizedMessage ?: "Failed to render 9:16 MP4 export."
+                )
+            }
+        }
+    }
+
+    fun exportAllClips(projectId: Long) {
+        if (_batchExportState.value is BatchExportUiState.Running) return
+
+        batchJob = viewModelScope.launch {
+            try {
+                val project = repository.getProjectById(projectId)
+                    ?: throw IllegalStateException("Project not found.")
+                val clips = repository.observeClipsForProject(projectId).first()
+                if (clips.isEmpty()) {
+                    _batchExportState.value = BatchExportUiState.Error("No clips available to export.")
+                    return@launch
+                }
+
+                clips.forEachIndexed { idx, clip ->
+                    _batchExportState.value = BatchExportUiState.Running(
+                        currentIndex = idx + 1,
+                        totalCount = clips.size,
+                        clipTitle = clip.title,
+                        progressPercent = 0
+                    )
+                    val result = exporter.exportClipToGallery(
+                        sourceUri = Uri.parse(project.sourceUri),
+                        sourceWidth = project.width,
+                        sourceHeight = project.height,
+                        clip = clip,
+                        onProgress = { pct ->
+                            _batchExportState.value = BatchExportUiState.Running(
+                                currentIndex = idx + 1,
+                                totalCount = clips.size,
+                                clipTitle = clip.title,
+                                progressPercent = pct
+                            )
+                        }
+                    )
+                    repository.recordExport(
+                        clip = clip,
+                        projectTitle = project.title,
+                        outputUri = result.galleryUri.toString(),
+                        fileSizeBytes = result.fileSizeBytes,
+                        resolutionLabel = result.resolutionLabel
+                    )
+                }
+
+                _batchExportState.value = BatchExportUiState.Completed(exportedCount = clips.size)
+            } catch (e: CancellationException) {
+                _batchExportState.value = BatchExportUiState.Idle
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Batch export failed", e)
+                _batchExportState.value = BatchExportUiState.Error(
+                    e.localizedMessage ?: "Batch export interrupted."
+                )
+            }
+        }
+    }
+
+    fun cancelBatchExport() {
+        batchJob?.cancel()
+        batchJob = null
+        _batchExportState.value = BatchExportUiState.Idle
+    }
+
+    fun resetBatchExportState() {
+        _batchExportState.value = BatchExportUiState.Idle
+    }
+
+    fun resetExportState() {
+        _exportState.value = ExportUiState.Idle
+    }
+
+    fun deleteProject(projectId: Long) {
+        viewModelScope.launch {
+            repository.deleteProject(projectId)
+        }
+    }
+
+    fun deleteExport(exportId: Long) {
+        viewModelScope.launch {
+            repository.deleteExport(exportId)
+        }
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "ClipForge",
+  "description": "AI video clipper that detects viral moments in MP4s and exports captioned 9:16 TikTok and YouTube Shorts clips.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
