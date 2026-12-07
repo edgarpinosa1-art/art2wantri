@@ -59,4 +59,15 @@ class ExampleUnitTest {
         assertEquals(12_500L, ClipJsonParser.normalizeTimestampToMs(12.5, 90_000L))
         assertEquals(45_000L, ClipJsonParser.normalizeTimestampToMs(45_000.0, 90_000L))
     }
+
+    @Test
+    fun offlineModelCatalog_containsValidUngatedTaskModels() {
+        assertTrue(com.example.ai.OfflineModelCatalog.models.size >= 2)
+        assertTrue(
+            com.example.ai.OfflineModelCatalog.models.all {
+                it.downloadUrl.startsWith("https://huggingface.co/") && it.fileName.endsWith(".task")
+            }
+        )
+        assertTrue(com.example.ai.AiEngineMode.entries.contains(com.example.ai.AiEngineMode.OFFLINE_ON_DEVICE))
+    }
 }

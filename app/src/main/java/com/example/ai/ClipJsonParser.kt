@@ -17,10 +17,15 @@ enum class AiEngineMode(
     val shortLabel: String,
     val description: String
 ) {
+    OFFLINE_ON_DEVICE(
+        label = "Offline AI (Downloaded)",
+        shortLabel = "Offline AI",
+        description = "100% offline on-device open-source LLM (.task) — zero server, zero API key"
+    ),
     OPEN_SOURCE_LLM(
         label = "Open-Source LLM (Free)",
         shortLabel = "Open-Source LLM",
-        description = "Keyless open-source chain (Pollinations, AI Horde, Mlvoca) for sideloaded phones"
+        description = "Keyless open-source cloud chain (Pollinations, AI Horde, Mlvoca)"
     ),
     FIREBASE_GEMINI(
         label = "Gemini AI (Firebase)",

@@ -28,7 +28,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.OfflineBolt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Translate
@@ -37,6 +39,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -56,6 +59,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.ai.InstalledOfflineModel
+import com.example.ai.ModelDownloadState
 import com.example.data.local.ClipProjectEntity
 import com.example.data.local.ExportedClipEntity
 import com.example.ui.FormatUtils
@@ -76,10 +81,13 @@ import com.example.ui.theme.VoltLimeContainer
 fun StudioHomeScreen(
     projects: List<ClipProjectEntity>,
     exports: List<ExportedClipEntity>,
+    activeOfflineModel: InstalledOfflineModel?,
+    modelDownloadState: ModelDownloadState,
     onPickVideoUri: (Uri) -> Unit,
     onOpenProject: (Long) -> Unit,
     onDeleteProject: (Long) -> Unit,
     onOpenExportsTab: () -> Unit,
+    onOpenOfflineModels: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -121,6 +129,14 @@ fun StudioHomeScreen(
                     onBrowseFiles = {
                         documentPickerLauncher.launch(arrayOf("video/mp4", "video/*"))
                     }
+                )
+            }
+
+            item {
+                OfflineModelQuickCard(
+                    activeModel = activeOfflineModel,
+                    downloadState = modelDownloadState,
+                    onClick = onOpenOfflineModels
                 )
             }
 
@@ -530,6 +546,100 @@ private fun EmptyProjectsCard() {
                 style = MaterialTheme.typography.bodyMedium,
                 color = MutedSlate
             )
+        }
+    }
+}
+
+@Composable
+private fun OfflineModelQuickCard(
+    activeModel: InstalledOfflineModel?,
+    downloadState: ModelDownloadState,
+    onClick: () -> Unit
+) {
+    val context = LocalContext.current
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.large)
+            .clickable(onClick = onClick)
+            .testTag("offline_models_card"),
+        shape = MaterialTheme.shapes.large,
+        color = CarbonSurface,
+        border = BorderStroke(
+            1.dp,
+            if (activeModel != null) VoltLime.copy(alpha = 0.5f) else CarbonBorder
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (activeModel != null) VoltLimeContainer else HyperCyanContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (activeModel != null) Icons.Rounded.OfflineBolt else Icons.Rounded.Download,
+                        contentDescription = "Manage offline AI models",
+                        tint = if (activeModel != null) VoltLime else HyperCyan
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (activeModel != null) {
+                            "Offline AI Ready: ${activeModel.name}"
+                        } else {
+                            "Download Offline Open-Source LLM"
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        color = StudioWhite,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = when (downloadState) {
+                            is ModelDownloadState.Downloading -> {
+                                val pct = (downloadState.progressFraction * 100).toInt()
+                                "Downloading ${downloadState.modelName} ($pct%)..."
+                            }
+                            else -> if (activeModel != null) {
+                                "${FormatUtils.formatFileSize(context, activeModel.fileSizeBytes)} • 100% on-device, zero API key"
+                            } else {
+                                "Tap to download Qwen 2.5 or DeepSeek-R1 (.task) for offline clipping"
+                            }
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MutedSlate,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = if (activeModel != null) "Manage" else "Get",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (activeModel != null) VoltLime else HyperCyan,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            if (downloadState is ModelDownloadState.Downloading && downloadState.totalBytes > 0L) {
+                LinearProgressIndicator(
+                    progress = { downloadState.progressFraction.coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(3.dp)),
+                    color = VoltLime,
+                    trackColor = CarbonElevated
+                )
+            }
         }
     }
 }

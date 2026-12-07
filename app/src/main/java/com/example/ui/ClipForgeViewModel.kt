@@ -10,10 +10,15 @@ import com.example.ai.BrollMediaRepository
 import com.example.ai.BrollSearchResult
 import com.example.ai.ClipAnalysisConfig
 import com.example.ai.ClipAnalysisResult
+import com.example.ai.DownloadableLlmModel
 import com.example.ai.FaceTrackingAnalyzer
 import com.example.ai.FirebaseRuntimeStatus
 import com.example.ai.GeminiClipAnalyzer
+import com.example.ai.InstalledOfflineModel
 import com.example.ai.MediaPrepHelper
+import com.example.ai.ModelDownloadState
+import com.example.ai.OfflineModelRepository
+import com.example.ai.OfflineOnDeviceLlmAnalyzer
 import com.example.ai.OpenSourceLlmAnalyzer
 import com.example.ai.VideoMetadataInfo
 import com.example.data.local.ClipForgeDatabase
@@ -110,10 +115,13 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
     private val repository = ClipForgeRepository(database.clipDao())
     private val geminiAnalyzer = GeminiClipAnalyzer()
     private val openSourceAnalyzer = OpenSourceLlmAnalyzer()
+    private val offlineModelRepository = OfflineModelRepository(application)
+    private val offlineAnalyzer = OfflineOnDeviceLlmAnalyzer(application, offlineModelRepository)
     private val brollRepo = BrollMediaRepository(application)
     private val exporter = Media3ClipExporter(application)
 
     private var batchJob: Job? = null
+    private var modelDownloadJob: Job? = null
     private var lastAnalyzedInfo: VideoMetadataInfo? = null
     private var lastConfig: ClipAnalysisConfig? = null
 
@@ -123,11 +131,20 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
     val exports: StateFlow<List<ExportedClipEntity>> = repository.exports
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    private val _installedModels = MutableStateFlow(offlineModelRepository.listInstalledModels())
+    val installedModels: StateFlow<List<InstalledOfflineModel>> = _installedModels.asStateFlow()
+
+    private val _activeOfflineModel = MutableStateFlow(offlineModelRepository.getActiveModel())
+    val activeOfflineModel: StateFlow<InstalledOfflineModel?> = _activeOfflineModel.asStateFlow()
+
+    private val _modelDownloadState = MutableStateFlow<ModelDownloadState>(ModelDownloadState.Idle)
+    val modelDownloadState: StateFlow<ModelDownloadState> = _modelDownloadState.asStateFlow()
+
     private val _selectedEngine = MutableStateFlow(
-        if (FirebaseRuntimeStatus.isFirebaseAiUsableOnThisDevice(application)) {
-            AiEngineMode.FIREBASE_GEMINI
-        } else {
-            AiEngineMode.OPEN_SOURCE_LLM
+        when {
+            FirebaseRuntimeStatus.isFirebaseAiUsableOnThisDevice(application) -> AiEngineMode.FIREBASE_GEMINI
+            offlineModelRepository.getActiveModel() != null -> AiEngineMode.OFFLINE_ON_DEVICE
+            else -> AiEngineMode.OPEN_SOURCE_LLM
         }
     )
     val selectedEngine: StateFlow<AiEngineMode> = _selectedEngine.asStateFlow()
@@ -152,6 +169,102 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun setAiEngine(mode: AiEngineMode) {
         _selectedEngine.value = mode
+    }
+
+    private fun refreshOfflineModels() {
+        _installedModels.value = offlineModelRepository.listInstalledModels()
+        _activeOfflineModel.value = offlineModelRepository.getActiveModel()
+    }
+
+    fun downloadOfflineModel(model: DownloadableLlmModel) {
+        if (_modelDownloadState.value is ModelDownloadState.Downloading) return
+        modelDownloadJob = viewModelScope.launch {
+            _modelDownloadState.value = ModelDownloadState.Downloading(
+                modelId = model.id,
+                modelName = model.name,
+                downloadedBytes = 0L,
+                totalBytes = 0L,
+                progressFraction = 0f
+            )
+            try {
+                offlineModelRepository.downloadModel(model) { downloaded, total, fraction ->
+                    _modelDownloadState.value = ModelDownloadState.Downloading(
+                        modelId = model.id,
+                        modelName = model.name,
+                        downloadedBytes = downloaded,
+                        totalBytes = total,
+                        progressFraction = fraction
+                    )
+                }
+                refreshOfflineModels()
+                _selectedEngine.value = AiEngineMode.OFFLINE_ON_DEVICE
+                _modelDownloadState.value = ModelDownloadState.Idle
+            } catch (e: CancellationException) {
+                _modelDownloadState.value = ModelDownloadState.Idle
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Offline model download failed", e)
+                _modelDownloadState.value = ModelDownloadState.Error(
+                    e.localizedMessage ?: "Failed downloading ${model.name}."
+                )
+            }
+        }
+    }
+
+    fun cancelModelDownload() {
+        modelDownloadJob?.cancel()
+        modelDownloadJob = null
+        _modelDownloadState.value = ModelDownloadState.Idle
+    }
+
+    fun importLocalModelUri(uri: Uri) {
+        if (_modelDownloadState.value is ModelDownloadState.Downloading) return
+        modelDownloadJob = viewModelScope.launch {
+            _modelDownloadState.value = ModelDownloadState.Downloading(
+                modelId = "local_import",
+                modelName = "Importing local model...",
+                downloadedBytes = 0L,
+                totalBytes = 0L,
+                progressFraction = 0f
+            )
+            try {
+                offlineModelRepository.importLocalModelUri(uri) { copied, total, fraction ->
+                    _modelDownloadState.value = ModelDownloadState.Downloading(
+                        modelId = "local_import",
+                        modelName = "Importing local model...",
+                        downloadedBytes = copied,
+                        totalBytes = total,
+                        progressFraction = fraction
+                    )
+                }
+                refreshOfflineModels()
+                _selectedEngine.value = AiEngineMode.OFFLINE_ON_DEVICE
+                _modelDownloadState.value = ModelDownloadState.Idle
+            } catch (e: CancellationException) {
+                _modelDownloadState.value = ModelDownloadState.Idle
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Local model import failed", e)
+                _modelDownloadState.value = ModelDownloadState.Error(
+                    e.localizedMessage ?: "Unable to import local .task/.bin model."
+                )
+            }
+        }
+    }
+
+    fun selectActiveOfflineModel(fileName: String) {
+        offlineModelRepository.setActiveModel(fileName)
+        refreshOfflineModels()
+        _selectedEngine.value = AiEngineMode.OFFLINE_ON_DEVICE
+    }
+
+    fun deleteOfflineModel(fileName: String) {
+        offlineAnalyzer.close()
+        offlineModelRepository.deleteModel(fileName)
+        refreshOfflineModels()
+        if (_activeOfflineModel.value == null && _selectedEngine.value == AiEngineMode.OFFLINE_ON_DEVICE) {
+            _selectedEngine.value = AiEngineMode.OPEN_SOURCE_LLM
+        }
     }
 
     fun observeProject(projectId: Long): Flow<ClipProjectEntity?> =
@@ -191,13 +304,13 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
         runClipAnalysis(info, config)
     }
 
-    fun retryWithOpenSourceLlm() {
+    fun retryWithEngine(mode: AiEngineMode) {
         val info = lastAnalyzedInfo ?: run {
             resetAnalysisState()
             return
         }
-        val fallbackConfig = (lastConfig ?: return).copy(engineMode = AiEngineMode.OPEN_SOURCE_LLM)
-        _selectedEngine.value = AiEngineMode.OPEN_SOURCE_LLM
+        val fallbackConfig = (lastConfig ?: return).copy(engineMode = mode)
+        _selectedEngine.value = mode
         runClipAnalysis(info, fallbackConfig)
     }
 
@@ -213,34 +326,55 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
                 val result: ClipAnalysisResult
                 val precomputedWaveform: List<Float>?
 
-                if (config.engineMode == AiEngineMode.OPEN_SOURCE_LLM) {
-                    val frames = MediaPrepHelper.prepareFramesForOpenSourceLlm(getApplication(), info)
-                    val waveform = FaceTrackingAnalyzer.extractAudioWaveform(
-                        context = getApplication(),
-                        uri = info.uri,
-                        durationMs = info.durationMs
-                    )
-                    precomputedWaveform = waveform
+                when (config.engineMode) {
+                    AiEngineMode.OFFLINE_ON_DEVICE -> {
+                        val waveform = FaceTrackingAnalyzer.extractAudioWaveform(
+                            context = getApplication(),
+                            uri = info.uri,
+                            durationMs = info.durationMs
+                        )
+                        precomputedWaveform = waveform
 
-                    _analysisState.value = AnalysisUiState.AnalyzingWithAi(
-                        fileName = info.displayName,
-                        engineMode = AiEngineMode.OPEN_SOURCE_LLM
-                    )
-                    result = openSourceAnalyzer.analyzeVideoForClips(
-                        metadata = info,
-                        frames = frames,
-                        waveform = waveform,
-                        config = config
-                    )
-                } else {
-                    val payload = MediaPrepHelper.preparePayloadForGemini(getApplication(), info)
-                    precomputedWaveform = null
+                        _analysisState.value = AnalysisUiState.AnalyzingWithAi(
+                            fileName = info.displayName,
+                            engineMode = AiEngineMode.OFFLINE_ON_DEVICE
+                        )
+                        result = offlineAnalyzer.analyzeVideoForClips(
+                            metadata = info,
+                            waveform = waveform,
+                            config = config
+                        )
+                    }
+                    AiEngineMode.OPEN_SOURCE_LLM -> {
+                        val frames = MediaPrepHelper.prepareFramesForOpenSourceLlm(getApplication(), info)
+                        val waveform = FaceTrackingAnalyzer.extractAudioWaveform(
+                            context = getApplication(),
+                            uri = info.uri,
+                            durationMs = info.durationMs
+                        )
+                        precomputedWaveform = waveform
 
-                    _analysisState.value = AnalysisUiState.AnalyzingWithAi(
-                        fileName = info.displayName,
-                        engineMode = AiEngineMode.FIREBASE_GEMINI
-                    )
-                    result = geminiAnalyzer.analyzeVideoForClips(payload, config)
+                        _analysisState.value = AnalysisUiState.AnalyzingWithAi(
+                            fileName = info.displayName,
+                            engineMode = AiEngineMode.OPEN_SOURCE_LLM
+                        )
+                        result = openSourceAnalyzer.analyzeVideoForClips(
+                            metadata = info,
+                            frames = frames,
+                            waveform = waveform,
+                            config = config
+                        )
+                    }
+                    AiEngineMode.FIREBASE_GEMINI -> {
+                        val payload = MediaPrepHelper.preparePayloadForGemini(getApplication(), info)
+                        precomputedWaveform = null
+
+                        _analysisState.value = AnalysisUiState.AnalyzingWithAi(
+                            fileName = info.displayName,
+                            engineMode = AiEngineMode.FIREBASE_GEMINI
+                        )
+                        result = geminiAnalyzer.analyzeVideoForClips(payload, config)
+                    }
                 }
 
                 _analysisState.value = AnalysisUiState.TrackingFaces(info.displayName)
@@ -325,10 +459,10 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             _hookRegenState.value = HookRegenUiState.Loading
             try {
-                val hooks = if (_selectedEngine.value == AiEngineMode.OPEN_SOURCE_LLM) {
-                    openSourceAnalyzer.regenerateHooksForClip(clip, language)
-                } else {
-                    geminiAnalyzer.regenerateHooksForClip(clip, language)
+                val hooks = when (_selectedEngine.value) {
+                    AiEngineMode.OFFLINE_ON_DEVICE -> offlineAnalyzer.regenerateHooksForClip(clip, language)
+                    AiEngineMode.OPEN_SOURCE_LLM -> openSourceAnalyzer.regenerateHooksForClip(clip, language)
+                    AiEngineMode.FIREBASE_GEMINI -> geminiAnalyzer.regenerateHooksForClip(clip, language)
                 }
                 if (hooks.isNotEmpty()) {
                     _hookRegenState.value = HookRegenUiState.Suggestions(hooks)
@@ -378,10 +512,10 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             _sceneDirectorState.value = SceneDirectorUiState.DirectingScenes
             try {
-                val cues = if (_selectedEngine.value == AiEngineMode.OPEN_SOURCE_LLM) {
-                    openSourceAnalyzer.generateSceneInsertsForClip(clip, language)
-                } else {
-                    geminiAnalyzer.generateSceneInsertsForClip(clip, language)
+                val cues = when (_selectedEngine.value) {
+                    AiEngineMode.OFFLINE_ON_DEVICE -> offlineAnalyzer.generateSceneInsertsForClip(clip, language)
+                    AiEngineMode.OPEN_SOURCE_LLM -> openSourceAnalyzer.generateSceneInsertsForClip(clip, language)
+                    AiEngineMode.FIREBASE_GEMINI -> geminiAnalyzer.generateSceneInsertsForClip(clip, language)
                 }
                 val updated = clip.copy(
                     sceneInsertsJson = SceneInsertSerializer.toJson(cues),
@@ -649,5 +783,11 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             repository.deleteExport(exportId)
         }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        modelDownloadJob?.cancel()
+        offlineAnalyzer.close()
     }
 }

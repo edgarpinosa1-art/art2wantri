@@ -17,6 +17,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -33,6 +36,7 @@ import com.example.ui.AnalysisUiState
 import com.example.ui.ClipForgeViewModel
 import com.example.ui.components.AiScanTheaterDialog
 import com.example.ui.components.ClipConfiguratorSheet
+import com.example.ui.components.OfflineModelManagerSheet
 import com.example.ui.screens.ClipEditorScreen
 import com.example.ui.screens.ExportsScreen
 import com.example.ui.screens.ProjectClipsScreen
@@ -58,6 +62,9 @@ fun ClipForgeNavHost(
 
     val projects by viewModel.projects.collectAsStateWithLifecycle()
     val exports by viewModel.exports.collectAsStateWithLifecycle()
+    val installedModels by viewModel.installedModels.collectAsStateWithLifecycle()
+    val activeOfflineModel by viewModel.activeOfflineModel.collectAsStateWithLifecycle()
+    val modelDownloadState by viewModel.modelDownloadState.collectAsStateWithLifecycle()
     val selectedEngine by viewModel.selectedEngine.collectAsStateWithLifecycle()
     val pendingVideoInfo by viewModel.pendingVideoInfo.collectAsStateWithLifecycle()
     val analysisState by viewModel.analysisState.collectAsStateWithLifecycle()
@@ -65,6 +72,8 @@ fun ClipForgeNavHost(
     val batchExportState by viewModel.batchExportState.collectAsStateWithLifecycle()
     val hookRegenState by viewModel.hookRegenState.collectAsStateWithLifecycle()
     val sceneDirectorState by viewModel.sceneDirectorState.collectAsStateWithLifecycle()
+
+    var showOfflineModelSheet by remember { mutableStateOf(false) }
 
     LaunchedEffect(analysisState) {
         val state = analysisState
@@ -153,6 +162,8 @@ fun ClipForgeNavHost(
                 StudioHomeScreen(
                     projects = projects,
                     exports = exports,
+                    activeOfflineModel = activeOfflineModel,
+                    modelDownloadState = modelDownloadState,
                     onPickVideoUri = viewModel::onVideoUriSelected,
                     onOpenProject = { projectId ->
                         navController.navigate("project/$projectId")
@@ -163,7 +174,8 @@ fun ClipForgeNavHost(
                             popUpTo(ROUTE_STUDIO)
                             launchSingleTop = true
                         }
-                    }
+                    },
+                    onOpenOfflineModels = { showOfflineModelSheet = true }
                 )
             }
 
@@ -239,6 +251,8 @@ fun ClipForgeNavHost(
         ClipConfiguratorSheet(
             info = info,
             defaultEngine = selectedEngine,
+            activeOfflineModel = activeOfflineModel,
+            onManageOfflineModels = { showOfflineModelSheet = true },
             onDismiss = viewModel::dismissConfigurator,
             onStartClip = viewModel::startAiClipAnalysis
         )
@@ -246,7 +260,26 @@ fun ClipForgeNavHost(
 
     AiScanTheaterDialog(
         state = analysisState,
+        activeOfflineModel = activeOfflineModel,
         onDismissError = viewModel::resetAnalysisState,
-        onSwitchToOpenSourceLlm = viewModel::retryWithOpenSourceLlm
+        onRetryWithEngine = viewModel::retryWithEngine,
+        onOpenOfflineModels = {
+            viewModel.resetAnalysisState()
+            showOfflineModelSheet = true
+        }
     )
+
+    if (showOfflineModelSheet) {
+        OfflineModelManagerSheet(
+            installedModels = installedModels,
+            activeModel = activeOfflineModel,
+            downloadState = modelDownloadState,
+            onDownloadModel = viewModel::downloadOfflineModel,
+            onCancelDownload = viewModel::cancelModelDownload,
+            onSelectActiveModel = viewModel::selectActiveOfflineModel,
+            onDeleteModel = viewModel::deleteOfflineModel,
+            onImportLocalModelUri = viewModel::importLocalModelUri,
+            onDismiss = { showOfflineModelSheet = false }
+        )
+    }
 }

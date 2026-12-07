@@ -32,8 +32,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.OfflineBolt
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Whatshot
 import androidx.compose.material3.Button
@@ -52,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -79,6 +82,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.ai.AiEngineMode
 import com.example.ai.ClipAnalysisConfig
+import com.example.ai.InstalledOfflineModel
 import com.example.ai.VideoMetadataInfo
 import com.example.data.local.CaptionStylePreset
 import com.example.ui.AnalysisUiState
@@ -174,6 +178,8 @@ fun LocalThumbnailImage(
 fun ClipConfiguratorSheet(
     info: VideoMetadataInfo,
     defaultEngine: AiEngineMode,
+    activeOfflineModel: InstalledOfflineModel?,
+    onManageOfflineModels: () -> Unit,
     onDismiss: () -> Unit,
     onStartClip: (ClipAnalysisConfig) -> Unit
 ) {
@@ -473,20 +479,80 @@ fun ClipConfiguratorSheet(
                     style = MaterialTheme.typography.bodySmall,
                     color = MutedSlate
                 )
+                if (selectedEngine == AiEngineMode.OFFLINE_ON_DEVICE) {
+                    val isOfflineReady = activeOfflineModel != null
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isOfflineReady) VoltLimeContainer else CoralContainer,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isOfflineReady) VoltLime.copy(alpha = 0.65f) else CoralFlame.copy(alpha = 0.7f)
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isOfflineReady) Icons.Rounded.OfflineBolt else Icons.Rounded.Download,
+                                    contentDescription = null,
+                                    tint = if (isOfflineReady) VoltLime else CoralFlame,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = if (activeOfflineModel != null) {
+                                        "Ready: ${activeOfflineModel.name} (${FormatUtils.formatFileSize(context, activeOfflineModel.fileSizeBytes)})"
+                                    } else {
+                                        "No offline model downloaded (~1.6 GB)"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = StudioWhite,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(
+                                onClick = onManageOfflineModels,
+                                modifier = Modifier.testTag("config_manage_offline_models_button")
+                            ) {
+                                Text(
+                                    text = if (isOfflineReady) "Change" else "Download Model",
+                                    color = if (isOfflineReady) VoltLime else HyperCyan,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
             }
+
+            val missingOfflineModel =
+                selectedEngine == AiEngineMode.OFFLINE_ON_DEVICE && activeOfflineModel == null
 
             Button(
                 onClick = {
-                    onStartClip(
-                        ClipAnalysisConfig(
-                            clipCount = selectedClipCount,
-                            minDurationSec = minDur,
-                            maxDurationSec = maxDur,
-                            defaultStyle = selectedStyle,
-                            punchZoomEnabled = punchZoomEnabled,
-                            engineMode = selectedEngine
+                    if (missingOfflineModel) {
+                        onManageOfflineModels()
+                    } else {
+                        onStartClip(
+                            ClipAnalysisConfig(
+                                clipCount = selectedClipCount,
+                                minDurationSec = minDur,
+                                maxDurationSec = maxDur,
+                                defaultStyle = selectedStyle,
+                                punchZoomEnabled = punchZoomEnabled,
+                                engineMode = selectedEngine
+                            )
                         )
-                    )
+                    }
                 },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -494,18 +560,22 @@ fun ClipConfiguratorSheet(
                     .testTag("start_ai_clip_button"),
                 shape = MaterialTheme.shapes.medium,
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = VoltLime,
+                    containerColor = if (missingOfflineModel) HyperCyan else VoltLime,
                     contentColor = ObsidianBg
                 )
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.AutoAwesome,
+                    imageVector = if (missingOfflineModel) Icons.Rounded.Download else Icons.Rounded.AutoAwesome,
                     contentDescription = null,
                     modifier = Modifier.size(20.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = stringResource(R.string.btn_start_ai_clip),
+                    text = if (missingOfflineModel) {
+                        "Download Offline Model (~1.6 GB)"
+                    } else {
+                        stringResource(R.string.btn_start_ai_clip)
+                    },
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
@@ -518,8 +588,10 @@ fun ClipConfiguratorSheet(
 @Composable
 fun AiScanTheaterDialog(
     state: AnalysisUiState,
+    activeOfflineModel: InstalledOfflineModel?,
     onDismissError: () -> Unit,
-    onSwitchToOpenSourceLlm: () -> Unit
+    onRetryWithEngine: (AiEngineMode) -> Unit,
+    onOpenOfflineModels: () -> Unit
 ) {
     if (state is AnalysisUiState.Idle || state is AnalysisUiState.Success) return
 
@@ -569,15 +641,45 @@ fun AiScanTheaterDialog(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MutedSlate
                     )
+                    if (activeOfflineModel != null && state.failedEngine != AiEngineMode.OFFLINE_ON_DEVICE) {
+                        Button(
+                            onClick = { onRetryWithEngine(AiEngineMode.OFFLINE_ON_DEVICE) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp)
+                                .testTag("switch_offline_retry_button"),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = VoltLime,
+                                contentColor = ObsidianBg
+                            )
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.OfflineBolt,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Use Offline AI (${activeOfflineModel.name})",
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                     if (state.failedEngine != AiEngineMode.OPEN_SOURCE_LLM) {
                         Button(
-                            onClick = onSwitchToOpenSourceLlm,
+                            onClick = { onRetryWithEngine(AiEngineMode.OPEN_SOURCE_LLM) },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(50.dp)
                                 .testTag("switch_open_source_retry_button"),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = VoltLime,
+                                containerColor = if (activeOfflineModel != null && state.failedEngine != AiEngineMode.OFFLINE_ON_DEVICE) {
+                                    HyperCyan
+                                } else {
+                                    VoltLime
+                                },
                                 contentColor = ObsidianBg
                             )
                         ) {
@@ -591,6 +693,25 @@ fun AiScanTheaterDialog(
                                 text = "Use Open-Source LLM (Free)",
                                 fontWeight = FontWeight.Bold
                             )
+                        }
+                    }
+                    if (activeOfflineModel == null) {
+                        OutlinedButton(
+                            onClick = onOpenOfflineModels,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("open_offline_models_from_error_button"),
+                            border = BorderStroke(1.dp, HyperCyan),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = HyperCyan)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Download Offline Model (~1.6 GB)")
                         }
                     }
                     OutlinedButton(
