@@ -16,10 +16,32 @@ private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store
 private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
+object FirebaseRuntimeStatus {
+    @Volatile
+    var hasLaunchDebugToken: Boolean = false
+        internal set
+
+    fun isFirebaseInitialized(context: Context): Boolean = try {
+        FirebaseApp.getApps(context).isNotEmpty()
+    } catch (_: Exception) {
+        false
+    }
+
+    fun isFirebaseAiUsableOnThisDevice(context: Context): Boolean {
+        if (!isFirebaseInitialized(context)) return false
+        return !BuildConfig.DEBUG || hasLaunchDebugToken
+    }
+}
+
 fun configureAppCheck(context: Context, intent: Intent?) {
+    FirebaseRuntimeStatus.hasLaunchDebugToken = false
     try {
         if (FirebaseApp.getApps(context).isEmpty()) {
             FirebaseApp.initializeApp(context)
+        }
+        if (FirebaseApp.getApps(context).isEmpty()) {
+            Log.w(TAG, "FirebaseApp could not be initialized (missing google-services config).")
+            return
         }
 
         if (BuildConfig.DEBUG) {
@@ -33,9 +55,10 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 prefs.edit()
                     .putString(DEBUG_SECRET_KEY, debugToken)
                     .commit()
+                FirebaseRuntimeStatus.hasLaunchDebugToken = true
                 Log.d(TAG, "App Check debug secret configured successfully.")
             } else {
-                Log.w(TAG, "No debug token found in Intent extra.")
+                Log.w(TAG, "No debug token found in Intent extra; sideloaded debug builds should prefer Open-Source LLM.")
             }
 
             FirebaseAppCheck.getInstance().installAppCheckProviderFactory(

@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.ai.ClipJsonParser
 import com.example.data.local.SceneDimensionMode
 import com.example.data.local.SceneInsertCue
 import com.example.media.SceneInsertRenderer
@@ -34,5 +35,28 @@ class ExampleUnitTest {
         assertEquals("00:15", FormatUtils.formatDurationMs(15_000L))
         assertEquals("01:05", FormatUtils.formatDurationMs(65_000L))
         assertEquals("1:01:05", FormatUtils.formatDurationMs(3_665_000L))
+    }
+
+    @Test
+    fun extractJsonObjectText_stripsProseAndMarkdownFences() {
+        val wrapped = """
+            <think>Let me think {braces inside thought}</think>
+            Here is your clip analysis JSON:
+            ```json
+            {"detectedLanguage":"Taglish","clips":[{"title":"Sample {Hook}",}],}
+            ```
+            Hope that helps!
+        """.trimIndent()
+        val extracted = ClipJsonParser.extractJsonObjectText(wrapped)
+        assertEquals(
+            """{"detectedLanguage":"Taglish","clips":[{"title":"Sample {Hook}"}]}""",
+            extracted
+        )
+    }
+
+    @Test
+    fun normalizeTimestampToMs_convertsSecondsFromSmallLlms() {
+        assertEquals(12_500L, ClipJsonParser.normalizeTimestampToMs(12.5, 90_000L))
+        assertEquals(45_000L, ClipJsonParser.normalizeTimestampToMs(45_000.0, 90_000L))
     }
 }

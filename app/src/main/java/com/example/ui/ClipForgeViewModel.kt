@@ -5,12 +5,16 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.ai.AiEngineMode
 import com.example.ai.BrollMediaRepository
 import com.example.ai.BrollSearchResult
 import com.example.ai.ClipAnalysisConfig
+import com.example.ai.ClipAnalysisResult
 import com.example.ai.FaceTrackingAnalyzer
+import com.example.ai.FirebaseRuntimeStatus
 import com.example.ai.GeminiClipAnalyzer
 import com.example.ai.MediaPrepHelper
+import com.example.ai.OpenSourceLlmAnalyzer
 import com.example.ai.VideoMetadataInfo
 import com.example.data.local.ClipForgeDatabase
 import com.example.data.local.ClipProjectEntity
@@ -44,10 +48,16 @@ sealed interface AnalysisUiState {
     data object Idle : AnalysisUiState
     data object InspectingVideo : AnalysisUiState
     data class PreparingMedia(val fileName: String) : AnalysisUiState
-    data class AnalyzingWithAi(val fileName: String) : AnalysisUiState
+    data class AnalyzingWithAi(
+        val fileName: String,
+        val engineMode: AiEngineMode = AiEngineMode.OPEN_SOURCE_LLM
+    ) : AnalysisUiState
     data class TrackingFaces(val fileName: String) : AnalysisUiState
     data class Success(val projectId: Long) : AnalysisUiState
-    data class Error(val message: String) : AnalysisUiState
+    data class Error(
+        val message: String,
+        val failedEngine: AiEngineMode? = null
+    ) : AnalysisUiState
 }
 
 sealed interface ExportUiState {
@@ -98,17 +108,29 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val database = ClipForgeDatabase.getInstance(application)
     private val repository = ClipForgeRepository(database.clipDao())
-    private val analyzer = GeminiClipAnalyzer()
+    private val geminiAnalyzer = GeminiClipAnalyzer()
+    private val openSourceAnalyzer = OpenSourceLlmAnalyzer()
     private val brollRepo = BrollMediaRepository(application)
     private val exporter = Media3ClipExporter(application)
 
     private var batchJob: Job? = null
+    private var lastAnalyzedInfo: VideoMetadataInfo? = null
+    private var lastConfig: ClipAnalysisConfig? = null
 
     val projects: StateFlow<List<ClipProjectEntity>> = repository.projects
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val exports: StateFlow<List<ExportedClipEntity>> = repository.exports
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private val _selectedEngine = MutableStateFlow(
+        if (FirebaseRuntimeStatus.isFirebaseAiUsableOnThisDevice(application)) {
+            AiEngineMode.FIREBASE_GEMINI
+        } else {
+            AiEngineMode.OPEN_SOURCE_LLM
+        }
+    )
+    val selectedEngine: StateFlow<AiEngineMode> = _selectedEngine.asStateFlow()
 
     private val _pendingVideoInfo = MutableStateFlow<VideoMetadataInfo?>(null)
     val pendingVideoInfo: StateFlow<VideoMetadataInfo?> = _pendingVideoInfo.asStateFlow()
@@ -127,6 +149,10 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _sceneDirectorState = MutableStateFlow<SceneDirectorUiState>(SceneDirectorUiState.Idle)
     val sceneDirectorState: StateFlow<SceneDirectorUiState> = _sceneDirectorState.asStateFlow()
+
+    fun setAiEngine(mode: AiEngineMode) {
+        _selectedEngine.value = mode
+    }
 
     fun observeProject(projectId: Long): Flow<ClipProjectEntity?> =
         repository.observeProject(projectId)
@@ -162,17 +188,63 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
     fun startAiClipAnalysis(config: ClipAnalysisConfig) {
         val info = _pendingVideoInfo.value ?: return
         _pendingVideoInfo.value = null
+        runClipAnalysis(info, config)
+    }
+
+    fun retryWithOpenSourceLlm() {
+        val info = lastAnalyzedInfo ?: run {
+            resetAnalysisState()
+            return
+        }
+        val fallbackConfig = (lastConfig ?: return).copy(engineMode = AiEngineMode.OPEN_SOURCE_LLM)
+        _selectedEngine.value = AiEngineMode.OPEN_SOURCE_LLM
+        runClipAnalysis(info, fallbackConfig)
+    }
+
+    private fun runClipAnalysis(info: VideoMetadataInfo, config: ClipAnalysisConfig) {
+        lastAnalyzedInfo = info
+        lastConfig = config
+        _selectedEngine.value = config.engineMode
 
         viewModelScope.launch {
             try {
                 _analysisState.value = AnalysisUiState.PreparingMedia(info.displayName)
-                val payload = MediaPrepHelper.preparePayloadForGemini(getApplication(), info)
 
-                _analysisState.value = AnalysisUiState.AnalyzingWithAi(info.displayName)
-                val result = analyzer.analyzeVideoForClips(payload, config)
+                val result: ClipAnalysisResult
+                val precomputedWaveform: List<Float>?
+
+                if (config.engineMode == AiEngineMode.OPEN_SOURCE_LLM) {
+                    val frames = MediaPrepHelper.prepareFramesForOpenSourceLlm(getApplication(), info)
+                    val waveform = FaceTrackingAnalyzer.extractAudioWaveform(
+                        context = getApplication(),
+                        uri = info.uri,
+                        durationMs = info.durationMs
+                    )
+                    precomputedWaveform = waveform
+
+                    _analysisState.value = AnalysisUiState.AnalyzingWithAi(
+                        fileName = info.displayName,
+                        engineMode = AiEngineMode.OPEN_SOURCE_LLM
+                    )
+                    result = openSourceAnalyzer.analyzeVideoForClips(
+                        metadata = info,
+                        frames = frames,
+                        waveform = waveform,
+                        config = config
+                    )
+                } else {
+                    val payload = MediaPrepHelper.preparePayloadForGemini(getApplication(), info)
+                    precomputedWaveform = null
+
+                    _analysisState.value = AnalysisUiState.AnalyzingWithAi(
+                        fileName = info.displayName,
+                        engineMode = AiEngineMode.FIREBASE_GEMINI
+                    )
+                    result = geminiAnalyzer.analyzeVideoForClips(payload, config)
+                }
 
                 _analysisState.value = AnalysisUiState.TrackingFaces(info.displayName)
-                val waveform = FaceTrackingAnalyzer.extractAudioWaveform(
+                val waveform = precomputedWaveform ?: FaceTrackingAnalyzer.extractAudioWaveform(
                     context = getApplication(),
                     uri = info.uri,
                     durationMs = info.durationMs
@@ -223,14 +295,16 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI analysis timed out", e)
                 _analysisState.value = AnalysisUiState.Error(
-                    "AI analysis timed out while scanning the video. Please try again."
+                    message = "AI analysis timed out while scanning the video. Please try again.",
+                    failedEngine = config.engineMode
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "AI clip detection failed", e)
                 _analysisState.value = AnalysisUiState.Error(
-                    e.localizedMessage ?: "Failed to analyze video with Gemini AI."
+                    message = e.localizedMessage ?: "Failed to analyze video with ${config.engineMode.shortLabel}.",
+                    failedEngine = config.engineMode
                 )
             }
         }
@@ -251,7 +325,11 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             _hookRegenState.value = HookRegenUiState.Loading
             try {
-                val hooks = analyzer.regenerateHooksForClip(clip, language)
+                val hooks = if (_selectedEngine.value == AiEngineMode.OPEN_SOURCE_LLM) {
+                    openSourceAnalyzer.regenerateHooksForClip(clip, language)
+                } else {
+                    geminiAnalyzer.regenerateHooksForClip(clip, language)
+                }
                 if (hooks.isNotEmpty()) {
                     _hookRegenState.value = HookRegenUiState.Suggestions(hooks)
                 } else {
@@ -300,7 +378,11 @@ class ClipForgeViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             _sceneDirectorState.value = SceneDirectorUiState.DirectingScenes
             try {
-                val cues = analyzer.generateSceneInsertsForClip(clip, language)
+                val cues = if (_selectedEngine.value == AiEngineMode.OPEN_SOURCE_LLM) {
+                    openSourceAnalyzer.generateSceneInsertsForClip(clip, language)
+                } else {
+                    geminiAnalyzer.generateSceneInsertsForClip(clip, language)
+                }
                 val updated = clip.copy(
                     sceneInsertsJson = SceneInsertSerializer.toJson(cues),
                     showSceneInserts = true

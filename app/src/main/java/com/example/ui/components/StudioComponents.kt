@@ -77,6 +77,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.R
+import com.example.ai.AiEngineMode
 import com.example.ai.ClipAnalysisConfig
 import com.example.ai.VideoMetadataInfo
 import com.example.data.local.CaptionStylePreset
@@ -172,6 +173,7 @@ fun LocalThumbnailImage(
 @Composable
 fun ClipConfiguratorSheet(
     info: VideoMetadataInfo,
+    defaultEngine: AiEngineMode,
     onDismiss: () -> Unit,
     onStartClip: (ClipAnalysisConfig) -> Unit
 ) {
@@ -184,6 +186,7 @@ fun ClipConfiguratorSheet(
     var customMinSec by remember { mutableIntStateOf(15) }
     var customMaxSec by remember { mutableIntStateOf(45.coerceAtMost(maxVideoSeconds)) }
     var selectedStyle by remember { mutableStateOf(CaptionStylePreset.HORMOZI_VOLT) }
+    var selectedEngine by remember(defaultEngine) { mutableStateOf(defaultEngine) }
     var punchZoomEnabled by remember { mutableStateOf(true) }
 
     val (minDur, maxDur) = when (selectedDurationPreset) {
@@ -433,6 +436,45 @@ fun ClipConfiguratorSheet(
                 }
             }
 
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "AI Analysis Engine",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = StudioWhite
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AiEngineMode.entries.forEach { mode ->
+                        val active = selectedEngine == mode
+                        FilterChip(
+                            selected = active,
+                            onClick = { selectedEngine = mode },
+                            modifier = Modifier.testTag("engine_${mode.name}"),
+                            label = { Text(mode.label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = HyperCyanContainer,
+                                selectedLabelColor = HyperCyan,
+                                containerColor = CarbonElevated,
+                                labelColor = MutedSlate
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = active,
+                                selectedBorderColor = HyperCyan,
+                                borderColor = CarbonBorder
+                            )
+                        )
+                    }
+                }
+                Text(
+                    text = selectedEngine.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MutedSlate
+                )
+            }
+
             Button(
                 onClick = {
                     onStartClip(
@@ -441,7 +483,8 @@ fun ClipConfiguratorSheet(
                             minDurationSec = minDur,
                             maxDurationSec = maxDur,
                             defaultStyle = selectedStyle,
-                            punchZoomEnabled = punchZoomEnabled
+                            punchZoomEnabled = punchZoomEnabled,
+                            engineMode = selectedEngine
                         )
                     )
                 },
@@ -475,7 +518,8 @@ fun ClipConfiguratorSheet(
 @Composable
 fun AiScanTheaterDialog(
     state: AnalysisUiState,
-    onDismissError: () -> Unit
+    onDismissError: () -> Unit,
+    onSwitchToOpenSourceLlm: () -> Unit
 ) {
     if (state is AnalysisUiState.Idle || state is AnalysisUiState.Success) return
 
@@ -525,6 +569,30 @@ fun AiScanTheaterDialog(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MutedSlate
                     )
+                    if (state.failedEngine != AiEngineMode.OPEN_SOURCE_LLM) {
+                        Button(
+                            onClick = onSwitchToOpenSourceLlm,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp)
+                                .testTag("switch_open_source_retry_button"),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = VoltLime,
+                                contentColor = ObsidianBg
+                            )
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Use Open-Source LLM (Free)",
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                     OutlinedButton(
                         onClick = onDismissError,
                         modifier = Modifier
@@ -539,16 +607,17 @@ fun AiScanTheaterDialog(
                         )
                     }
                 } else {
+                    val activeEngine = (state as? AnalysisUiState.AnalyzingWithAi)?.engineMode
                     val stageTitle = when (state) {
                         is AnalysisUiState.InspectingVideo -> "Inspecting MP4 Metadata..."
                         is AnalysisUiState.PreparingMedia -> "Extracting Audio & Keyframes..."
-                        is AnalysisUiState.AnalyzingWithAi -> "Gemini AI Scanning Viral Hooks..."
+                        is AnalysisUiState.AnalyzingWithAi -> "${state.engineMode.shortLabel} Scanning Viral Hooks..."
                         is AnalysisUiState.TrackingFaces -> "ML Kit Tracking Speakers & Waveform..."
                         else -> "Processing..."
                     }
                     val stageSubtitle = when (state) {
-                        is AnalysisUiState.PreparingMedia -> "Preparing ${state.fileName} for multimodal AI"
-                        is AnalysisUiState.AnalyzingWithAi -> "Detecting Tagalog/English speech, retention peaks & S-Tier timestamps"
+                        is AnalysisUiState.PreparingMedia -> "Preparing ${state.fileName} keyframes & audio peaks"
+                        is AnalysisUiState.AnalyzingWithAi -> "Detecting Tagalog/English hooks, pacing peaks & 3D scene inserts"
                         is AnalysisUiState.TrackingFaces -> "Computing auto-follow camera pan & 2-person split coordinates"
                         else -> "Reading video resolution and duration"
                     }
@@ -580,7 +649,7 @@ fun AiScanTheaterDialog(
                         StageDot(
                             active = state is AnalysisUiState.AnalyzingWithAi ||
                                 state is AnalysisUiState.TrackingFaces,
-                            label = "Gemini AI"
+                            label = activeEngine?.shortLabel ?: "AI Scan"
                         )
                         StageDot(
                             active = state is AnalysisUiState.TrackingFaces,

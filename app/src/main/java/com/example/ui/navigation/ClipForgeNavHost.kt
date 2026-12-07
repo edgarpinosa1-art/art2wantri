@@ -58,6 +58,7 @@ fun ClipForgeNavHost(
 
     val projects by viewModel.projects.collectAsStateWithLifecycle()
     val exports by viewModel.exports.collectAsStateWithLifecycle()
+    val selectedEngine by viewModel.selectedEngine.collectAsStateWithLifecycle()
     val pendingVideoInfo by viewModel.pendingVideoInfo.collectAsStateWithLifecycle()
     val analysisState by viewModel.analysisState.collectAsStateWithLifecycle()
     val exportState by viewModel.exportState.collectAsStateWithLifecycle()
@@ -237,6 +238,7 @@ fun ClipForgeNavHost(
     pendingVideoInfo?.let { info ->
         ClipConfiguratorSheet(
             info = info,
+            defaultEngine = selectedEngine,
             onDismiss = viewModel::dismissConfigurator,
             onStartClip = viewModel::startAiClipAnalysis
         )
@@ -244,6 +246,7 @@ fun ClipForgeNavHost(
 
     AiScanTheaterDialog(
         state = analysisState,
-        onDismissError = viewModel::resetAnalysisState
+        onDismissError = viewModel::resetAnalysisState,
+        onSwitchToOpenSourceLlm = viewModel::retryWithOpenSourceLlm
     )
 }

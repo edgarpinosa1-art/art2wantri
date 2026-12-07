@@ -192,6 +192,19 @@ object MediaPrepHelper {
         )
     }
 
+    suspend fun prepareFramesForOpenSourceLlm(
+        context: Context,
+        metadata: VideoMetadataInfo,
+        count: Int = 5
+    ): List<TimestampedFrame> = extractStoryboardFrames(
+        context = context,
+        uri = metadata.uri,
+        durationMs = metadata.durationMs,
+        count = count,
+        maxWidth = 384,
+        jpegQuality = 60
+    )
+
     @OptIn(UnstableApi::class)
     private suspend fun extractAudioTrack(
         context: Context,
@@ -239,7 +252,9 @@ object MediaPrepHelper {
         context: Context,
         uri: Uri,
         durationMs: Long,
-        count: Int
+        count: Int,
+        maxWidth: Int = 480,
+        jpegQuality: Int = 70
     ): List<TimestampedFrame> = withContext(Dispatchers.IO) {
         val frames = mutableListOf<TimestampedFrame>()
         val retriever = MediaMetadataRetriever()
@@ -253,9 +268,9 @@ object MediaPrepHelper {
                     timestampMs * 1000L,
                     MediaMetadataRetriever.OPTION_CLOSEST_SYNC
                 ) ?: continue
-                val scaled = scaleBitmapMaxWidth(bitmap, 480)
+                val scaled = scaleBitmapMaxWidth(bitmap, maxWidth)
                 val stream = ByteArrayOutputStream()
-                scaled.compress(Bitmap.CompressFormat.JPEG, 70, stream)
+                scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality, stream)
                 if (scaled != bitmap) scaled.recycle()
                 bitmap.recycle()
                 frames.add(TimestampedFrame(timestampMs = timestampMs, jpegBytes = stream.toByteArray()))

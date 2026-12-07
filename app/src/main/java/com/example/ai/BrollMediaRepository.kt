@@ -219,31 +219,36 @@ class BrollMediaRepository(private val context: Context) {
             append(". High contrast, dramatic studio lighting, clean dark obsidian gradient backdrop, punchy lime and cyan accent rim light, no cluttered small text.")
         }
 
-        val geminiError: Exception? = try {
-            val response = withTimeout(IMAGE_GEN_TIMEOUT_MS) {
-                aiImageModel.generateContent(prompt)
+        val geminiError: Exception? = if (FirebaseRuntimeStatus.isFirebaseAiUsableOnThisDevice(context)) {
+            try {
+                val response = withTimeout(IMAGE_GEN_TIMEOUT_MS) {
+                    aiImageModel.generateContent(prompt)
+                }
+                val imagePart = response.inlineDataParts.firstOrNull()
+                    ?: throw IllegalStateException("Gemini did not return an image for this prompt.")
+                val bytes = imagePart.inlineData
+                val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    ?: throw IllegalStateException("Generated AI image bytes could not be decoded.")
+                val file = withContext(Dispatchers.IO) {
+                    saveScaledBitmap(bitmap = bitmap, cueId = cueId, preserveAlpha = false)
+                }
+                return CachedBrollMedia(
+                    localPath = file.absolutePath,
+                    attribution = "Gemini AI Visual"
+                )
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                Log.w(TAG, "Gemini image generation timed out, trying AI Horde fallback", e)
+                IllegalStateException("Gemini image generation timed out")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Gemini image generation unavailable, trying AI Horde open-source fallback", e)
+                e
             }
-            val imagePart = response.inlineDataParts.firstOrNull()
-                ?: throw IllegalStateException("Gemini did not return an image for this prompt.")
-            val bytes = imagePart.inlineData
-            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                ?: throw IllegalStateException("Generated AI image bytes could not be decoded.")
-            val file = withContext(Dispatchers.IO) {
-                saveScaledBitmap(bitmap = bitmap, cueId = cueId, preserveAlpha = false)
-            }
-            return CachedBrollMedia(
-                localPath = file.absolutePath,
-                attribution = "Gemini AI Visual"
-            )
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Gemini image generation timed out, trying AI Horde fallback", e)
-            IllegalStateException("Gemini image generation timed out")
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "Gemini image generation unavailable, trying AI Horde open-source fallback", e)
-            e
+        } else {
+            Log.i(TAG, "Firebase AI not initialized/attested on this device; routing AI Visual directly to AI Horde.")
+            IllegalStateException("Firebase AI unavailable on sideloaded build")
         }
 
         // Real open-source fallback: AI Horde (aihorde.net) public Stable Diffusion workers

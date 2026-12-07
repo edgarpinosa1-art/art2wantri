@@ -1,15 +1,8 @@
 package com.example.ai
 
 import android.util.Log
-import com.example.data.local.CaptionPosition
-import com.example.data.local.CaptionSegment
-import com.example.data.local.CaptionSegmentSerializer
 import com.example.data.local.CaptionStylePreset
-import com.example.data.local.FramingMode
-import com.example.data.local.SceneDimensionMode
-import com.example.data.local.SceneIconType
 import com.example.data.local.SceneInsertCue
-import com.example.data.local.SceneInsertSerializer
 import com.example.data.local.ViralClipEntity
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
@@ -52,7 +45,8 @@ data class ClipAnalysisConfig(
     val minDurationSec: Int,
     val maxDurationSec: Int,
     val defaultStyle: CaptionStylePreset,
-    val punchZoomEnabled: Boolean
+    val punchZoomEnabled: Boolean,
+    val engineMode: AiEngineMode = AiEngineMode.OPEN_SOURCE_LLM
 )
 
 data class ClipAnalysisResult(
@@ -281,7 +275,7 @@ class GeminiClipAnalyzer {
             throw IllegalStateException("Gemini returned an empty response.")
         }
 
-        return parseResponse(
+        return ClipJsonParser.parseAnalysisResult(
             rawJson = jsonString,
             sourceDurationMs = durationMs,
             config = config
@@ -314,13 +308,7 @@ class GeminiClipAnalyzer {
             buffer.toString()
         }
 
-        val root = JSONObject(jsonString)
-        val arr = root.optJSONArray("hooks") ?: return emptyList()
-        return (0 until arr.length())
-            .map { arr.optString(it).trim() }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .take(3)
+        return ClipJsonParser.parseHookSuggestions(jsonString)
     }
 
     suspend fun generateSceneInsertsForClip(
@@ -359,165 +347,11 @@ class GeminiClipAnalyzer {
             buffer.toString()
         }
 
-        val root = JSONObject(jsonString)
-        return parseSceneInserts(
+        val root = JSONObject(ClipJsonParser.extractJsonObjectText(jsonString))
+        return ClipJsonParser.parseSceneInserts(
             rawArray = root.optJSONArray("sceneInserts"),
             clipDurationMs = clipDurationMs,
             clipSeed = clip.id.toInt()
-        )
-    }
-
-    private fun parseSceneInserts(
-        rawArray: org.json.JSONArray?,
-        clipDurationMs: Long,
-        clipSeed: Int
-    ): List<SceneInsertCue> {
-        if (rawArray == null) return emptyList()
-        val maxTrigger = (clipDurationMs - 1400L).coerceAtLeast(600L)
-        val cues = mutableListOf<SceneInsertCue>()
-        for (idx in 0 until rawArray.length()) {
-            val obj = rawArray.optJSONObject(idx) ?: continue
-            val headline = obj.optString("headline").trim()
-            if (headline.isEmpty()) continue
-            val modeRaw = obj.optString("dimensionMode", SceneDimensionMode.MODE_2_5D_PARALLAX.name)
-            val iconRaw = obj.optString("iconType", SceneIconType.SPARK.name)
-            val triggerMs = obj.optLong("triggerOffsetMs", 1200L + idx * 3200L)
-                .coerceIn(500L, maxTrigger)
-            val durationMs = obj.optLong("durationMs", 2500L).coerceIn(1500L, 3800L)
-
-            cues.add(
-                SceneInsertCue(
-                    id = "cue_${clipSeed}_${idx}_${System.currentTimeMillis()}",
-                    triggerOffsetMs = triggerMs,
-                    durationMs = durationMs,
-                    dimensionMode = SceneDimensionMode.entries.firstOrNull { it.name == modeRaw }
-                        ?: SceneDimensionMode.MODE_2_5D_PARALLAX,
-                    headline = headline.take(36),
-                    sublabel = obj.optString("sublabel", "").trim().take(28),
-                    brollQuery = obj.optString("brollQuery", headline).trim().take(48),
-                    iconType = SceneIconType.entries.firstOrNull { it.name == iconRaw }
-                        ?: SceneIconType.SPARK,
-                    placementX = 0.5f,
-                    placementY = if (idx % 2 == 0) 0.28f else 0.32f
-                )
-            )
-        }
-        return cues.sortedBy { it.triggerOffsetMs }.take(4)
-    }
-
-    private fun parseResponse(
-        rawJson: String,
-        sourceDurationMs: Long,
-        config: ClipAnalysisConfig
-    ): ClipAnalysisResult {
-        val root = JSONObject(rawJson)
-        val detectedLanguage = root.optString("detectedLanguage", "Taglish")
-            .ifBlank { "Taglish" }
-        val clipsArray = root.optJSONArray("clips")
-            ?: throw IllegalStateException("No clips array found in AI response.")
-
-        val parsedClips = mutableListOf<ViralClipEntity>()
-        val safeSourceDuration = sourceDurationMs.coerceAtLeast(2000L)
-
-        for (i in 0 until clipsArray.length()) {
-            val item = clipsArray.optJSONObject(i) ?: continue
-            var startMs = item.optLong("startTimeMs", 0L).coerceIn(0L, safeSourceDuration - 1000L)
-            var endMs = item.optLong("endTimeMs", safeSourceDuration)
-                .coerceIn(startMs + 1000L, safeSourceDuration)
-
-            if (endMs - startMs < 2000L && safeSourceDuration >= 3000L) {
-                endMs = (startMs + 15_000L).coerceAtMost(safeSourceDuration)
-                if (endMs - startMs < 2000L) {
-                    startMs = (endMs - 3000L).coerceAtLeast(0L)
-                }
-            }
-
-            val clipDuration = endMs - startMs
-            val score = item.optInt("viralScore", 88).coerceIn(50, 99)
-            val hookScore = item.optInt("hookScore", score).coerceIn(50, 99)
-            val pacingScore = item.optInt("pacingScore", (score - 2).coerceAtLeast(60)).coerceIn(50, 99)
-            val clarityScore = item.optInt("clarityScore", (score + 1).coerceAtMost(99)).coerceIn(50, 99)
-            val tierLabel = item.optString("tierLabel").ifBlank {
-                when {
-                    score >= 90 -> "S-Tier"
-                    score >= 80 -> "A-Tier"
-                    else -> "B-Tier"
-                }
-            }
-
-            val rawSegments = item.optJSONArray("captionSegments")
-            val segments = mutableListOf<CaptionSegment>()
-            if (rawSegments != null) {
-                for (s in 0 until rawSegments.length()) {
-                    val segObj = rawSegments.optJSONObject(s) ?: continue
-                    val segStart = segObj.optLong("startOffsetMs", 0L)
-                        .coerceIn(0L, clipDuration - 200L)
-                    val segEnd = segObj.optLong("endOffsetMs", segStart + 1800L)
-                        .coerceIn(segStart + 200L, clipDuration)
-                    val segText = segObj.optString("text").trim()
-                    if (segText.isNotEmpty()) {
-                        segments.add(
-                            CaptionSegment(
-                                startOffsetMs = segStart,
-                                endOffsetMs = segEnd,
-                                text = segText,
-                                emphasisWord = segObj.optString("emphasisWord", "")
-                            )
-                        )
-                    }
-                }
-            }
-
-            val sceneCues = parseSceneInserts(
-                rawArray = item.optJSONArray("sceneInserts"),
-                clipDurationMs = clipDuration,
-                clipSeed = i
-            )
-
-            parsedClips.add(
-                ViralClipEntity(
-                    projectId = 0L,
-                    title = item.optString("title", "Viral Moment #${i + 1}")
-                        .ifBlank { "Viral Moment #${i + 1}" },
-                    viralScore = score,
-                    tierLabel = tierLabel,
-                    hookScore = hookScore,
-                    pacingScore = pacingScore,
-                    clarityScore = clarityScore,
-                    hookBannerText = item.optString("hookBannerText", "WATCH UNTIL THE END")
-                        .ifBlank { "WATCH UNTIL THE END" },
-                    reason = item.optString("reason", "High-retention hook and strong vocal energy."),
-                    startTimeMs = startMs,
-                    endTimeMs = endMs,
-                    tiktokCaption = item.optString(
-                        "tiktokCaption",
-                        "Wait for the ending! #fyp #viral #shorts"
-                    ),
-                    youtubeTitle = item.optString("youtubeTitle", "Wait For This Moment #Shorts"),
-                    youtubeHashtags = item.optString("youtubeHashtags", "#Shorts #Viral"),
-                    captionStyle = config.defaultStyle.name,
-                    framingMode = FramingMode.AUTO_FOLLOW.name,
-                    captionPosition = CaptionPosition.BOTTOM.name,
-                    karaokeMode = true,
-                    punchZoomEnabled = config.punchZoomEnabled,
-                    showHookBanner = true,
-                    showCaptions = true,
-                    voiceBoostEnabled = true,
-                    playbackSpeed = 1.0f,
-                    captionSegmentsJson = CaptionSegmentSerializer.toJson(segments),
-                    sceneInsertsJson = SceneInsertSerializer.toJson(sceneCues),
-                    showSceneInserts = true
-                )
-            )
-        }
-
-        if (parsedClips.isEmpty()) {
-            throw IllegalStateException("AI did not detect any usable clips in this video.")
-        }
-
-        return ClipAnalysisResult(
-            detectedLanguage = detectedLanguage,
-            clips = parsedClips.sortedByDescending { it.viralScore }
         )
     }
 }
